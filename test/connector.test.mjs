@@ -17,7 +17,7 @@ async function setup(t,vendor){
   // For tests, the OAuth callback origin is the configured origin at construction.
   const call=(path,options={})=>fetch(c.origin+path,{redirect:'manual',...options});
   t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true});});
-  return {dir,c,app,calls,call,advance:n=>clock+=n};
+  return {dir,c,app,calls,call,advance:n=>clock+=n,now:()=>clock};
 }
 async function start(ctx){
   const get=await ctx.call('/quickbooks/connect',{headers:{Authorization:admin}});assert.equal(get.status,200);
@@ -146,4 +146,155 @@ test('official aging summaries require explicit as-of date and remain GET-only',
     const response=await ctx.call(path+'?report_date=2026-09-30',{headers:readHeaders});
     assert.equal(response.status,200);assert.equal((await response.json()).Header.ReportName,report);
   }
+});
+
+function readCalls(ctx){return ctx.calls.filter(call=>!call.url.includes('/tokens/bearer'));}
+function quickbooksReads(url,opts){
+  if(String(url).includes('/tokens/bearer')) return token();
+  assert.equal(opts.method,'GET');
+  assert.equal(opts.headers.Authorization,'Bearer secret-access');
+  const u=new URL(url);
+  assert.equal(u.origin,'https://sandbox-quickbooks.api.intuit.com');
+  assert.match(u.pathname,/^\/v3\/company\/123456\//);
+  return new Response(JSON.stringify({ok:true,path:u.pathname}));
+}
+const GL_COLUMNS=['tx_date','txn_type','doc_num','name','memo','account_name','split_acc','subt_nat_amount','debt_amt','credit_amt','nat_open_bal','create_by','create_date','last_mod_by','last_mod_date','is_adj','txn_id'];
+
+test('transaction entities accept updated_since and reject unknown or non-GET reads',async t=>{
+  const ctx=await setup(t,quickbooksReads);
+  await callback(ctx,await start(ctx));
+  const since='2026-12-02T04:21:00Z';
+  const millis='2026-12-02T04:21:00.100Z';
+  const accepted=[
+    [`/api/entities/Deposit?start=2&limit=50&updated_since=${encodeURIComponent(since)}`,`select * from Deposit where MetaData.LastUpdatedTime >= '${since}' orderby MetaData.LastUpdatedTime startposition 2 maxresults 50`],
+    [`/api/entities/VendorCredit?updated_since=${encodeURIComponent(millis)}`,`select * from VendorCredit where MetaData.LastUpdatedTime >= '${millis}' orderby MetaData.LastUpdatedTime startposition 1 maxresults 100`],
+    ['/api/entities/RefundReceipt','select * from RefundReceipt startposition 1 maxresults 100'],
+    ['/api/entities/Transfer?start=1&limit=1000','select * from Transfer startposition 1 maxresults 1000'],
+    [`/api/entities/Invoice?updated_since=${encodeURIComponent(since)}`,`select * from Invoice where MetaData.LastUpdatedTime >= '${since}' orderby MetaData.LastUpdatedTime startposition 1 maxresults 100`]
+  ];
+  for(const [path,query] of accepted){
+    const before=readCalls(ctx).length;
+    const response=await ctx.call(path,{headers:readHeaders});
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).ok,true);
+    const upstream=new URL(readCalls(ctx).at(-1).url);
+    assert.equal(upstream.pathname,`/v3/company/123456/query`);
+    assert.equal(upstream.searchParams.get('query'),query);
+    assert.equal(readCalls(ctx).length,before+1);
+  }
+  const before=readCalls(ctx).length;
+  assert.equal((await ctx.call(`/api/entities/Deposit?updated_since=${encodeURIComponent(since)}`)).status,401);
+  for(const query of [
+    '?updated_since=2026-12-02',
+    '?updated_since=2026-12-02T04:21:00%2B00:00',
+    '?updated_since=2026-02-30T00:00:00Z',
+    '?updated_since=2026-12-02T24:00:00Z',
+    `?updated_since=${encodeURIComponent(since)}&updated_since=${encodeURIComponent(millis)}`,
+    '?updated_since=',
+    '?foo=1',
+    `?updated_since=${encodeURIComponent(since)}&limit=1001`,
+    '?start=0',
+    '?limit=0'
+  ]){
+    assert.equal((await ctx.call('/api/entities/Deposit'+query,{headers:readHeaders})).status,400);
+  }
+  assert.equal((await ctx.call('/api/entities/Deposit',{method:'POST',headers:readHeaders,body:'{}'})).status,405);
+  assert.equal((await ctx.call('/api/entities/VendorCredit',{method:'PUT',headers:readHeaders})).status,405);
+  for(const path of ['/api/entities/CreditCardCredit','/api/entities/deposit','/api/entities/Transfer/1']){
+    const missing=await ctx.call(path,{headers:readHeaders});
+    assert.equal(missing.status,404);
+    assert.equal((await missing.json()).error,'Read endpoint not available.');
+  }
+  assert.equal(readCalls(ctx).length,before);
+});
+
+test('GeneralLedger accepts a bounded column query and rejects everything else',async t=>{
+  const ctx=await setup(t,quickbooksReads);
+  await callback(ctx,await start(ctx));
+  const columns=GL_COLUMNS.join(',');
+  const path='/api/reports/GeneralLedger?start_date=2026-10-01&end_date=2026-11-01&accounting_method=Accrual&account=35,36&columns='+columns;
+  const response=await ctx.call(path,{headers:readHeaders});
+  assert.equal(response.status,200);
+  const upstream=new URL(readCalls(ctx).at(-1).url);
+  assert.equal(upstream.pathname,'/v3/company/123456/reports/GeneralLedger');
+  assert.deepEqual(Object.fromEntries(upstream.searchParams),{
+    start_date:'2026-10-01',end_date:'2026-11-01',accounting_method:'Accrual',account:'35,36',columns
+  });
+  const cash=await ctx.call('/api/reports/GeneralLedger?start_date=2026-10-01&end_date=2026-10-01&accounting_method=Cash',{headers:readHeaders});
+  assert.equal(cash.status,200);
+  assert.deepEqual(Object.fromEntries(new URL(readCalls(ctx).at(-1).url).searchParams),{
+    start_date:'2026-10-01',end_date:'2026-10-01',accounting_method:'Cash'
+  });
+  const wide=await ctx.call('/api/reports/ProfitAndLoss?start_date=2026-01-01&end_date=2026-06-30&summarize_column_by=Month',{headers:readHeaders});
+  assert.equal(wide.status,200);
+  assert.equal(new URL(readCalls(ctx).at(-1).url).pathname,'/v3/company/123456/reports/ProfitAndLoss');
+  const before=readCalls(ctx).length;
+  assert.equal((await ctx.call('/api/reports/GeneralLedger?start_date=2026-10-01&end_date=2026-11-01')).status,401);
+  for(const query of [
+    '',
+    '?start_date=2026-10-01',
+    '?end_date=2026-11-01',
+    '?start_date=2026-10-01&end_date=2026-11-02',
+    '?start_date=2026-11-01&end_date=2026-10-01',
+    '?start_date=2026-02-30&end_date=2026-03-01',
+    '?start_date=2026-10-01&end_date=2026-10-31&accounting_method=cash',
+    '?start_date=2026-10-01&end_date=2026-10-31&account=35,abc',
+    '?start_date=2026-10-01&end_date=2026-10-31&account=35,',
+    '?start_date=2026-10-01&end_date=2026-10-31&columns=tx_date,debit_amt',
+    '?start_date=2026-10-01&end_date=2026-10-31&columns=tx_date,tx_date',
+    '?start_date=2026-10-01&end_date=2026-10-31&columns=',
+    '?start_date=2026-10-01&end_date=2026-10-31&summarize_column_by=Month',
+    '?start_date=2026-10-01&end_date=2026-10-31&start_date=2026-10-02'
+  ]){
+    assert.equal((await ctx.call('/api/reports/GeneralLedger'+query,{headers:readHeaders})).status,400,query);
+  }
+  assert.equal((await ctx.call('/api/reports/GeneralLedger?start_date=2026-10-01&end_date=2026-10-31',{method:'POST',headers:readHeaders})).status,405);
+  const missing=await ctx.call('/api/reports/GeneralLedgerDetail?start_date=2026-10-01&end_date=2026-10-31',{headers:readHeaders});
+  assert.equal(missing.status,404);
+  assert.equal((await missing.json()).error,'Read endpoint not available.');
+  assert.equal(readCalls(ctx).length,before);
+});
+
+test('change data capture accepts an allowlisted window and rejects the rest',async t=>{
+  const ctx=await setup(t,quickbooksReads);
+  await callback(ctx,await start(ctx));
+  const recent=new Date(ctx.now()-24*60*60*1000).toISOString();
+  const edge=new Date(ctx.now()-30*24*60*60*1000).toISOString();
+  const entities='Deposit,VendorCredit,RefundReceipt,Transfer';
+  const response=await ctx.call(`/api/cdc?entities=${entities}&changedSince=${encodeURIComponent(recent)}`,{headers:readHeaders});
+  assert.equal(response.status,200);
+  const upstream=new URL(readCalls(ctx).at(-1).url);
+  assert.equal(readCalls(ctx).at(-1).opts.method,'GET');
+  assert.equal(upstream.pathname,'/v3/company/123456/cdc');
+  assert.equal(upstream.searchParams.get('entities'),entities);
+  assert.equal(upstream.searchParams.get('changedSince'),recent);
+  const boundary=await ctx.call(`/api/cdc?entities=Invoice&changedSince=${encodeURIComponent(edge)}`,{headers:readHeaders});
+  assert.equal(boundary.status,200);
+  assert.equal(new URL(readCalls(ctx).at(-1).url).searchParams.get('changedSince'),edge);
+  const before=readCalls(ctx).length;
+  assert.equal((await ctx.call(`/api/cdc?entities=Invoice&changedSince=${encodeURIComponent(edge)}`)).status,401);
+  const stale=new Date(ctx.now()-30*24*60*60*1000-1).toISOString();
+  const future=new Date(ctx.now()+1000).toISOString();
+  for(const query of [
+    '',
+    '?entities=Invoice',
+    `?changedSince=${encodeURIComponent(recent)}`,
+    `?entities=Invoice&changedSince=${encodeURIComponent(stale)}`,
+    `?entities=Invoice&changedSince=${encodeURIComponent(future)}`,
+    '?entities=Invoice&changedSince=2026-12-02',
+    `?entities=Invoice&changedSince=${encodeURIComponent('2026-12-02T00:00:00-06:00')}`,
+    '?entities=Deposit,CreditCardCredit&changedSince='+encodeURIComponent(recent),
+    '?entities=Deposit,Deposit&changedSince='+encodeURIComponent(recent),
+    '?entities=&changedSince='+encodeURIComponent(recent),
+    `?entities=Invoice&changedSince=${encodeURIComponent(recent)}&start=1`,
+    `?entities=Invoice&entities=Bill&changedSince=${encodeURIComponent(recent)}`
+  ]){
+    assert.equal((await ctx.call('/api/cdc'+query,{headers:readHeaders})).status,400,query);
+  }
+  assert.equal((await ctx.call(`/api/cdc?entities=Invoice&changedSince=${encodeURIComponent(recent)}`,{method:'POST',headers:readHeaders})).status,405);
+  assert.equal((await ctx.call('/api/cdc',{method:'DELETE',headers:readHeaders})).status,405);
+  const missing=await ctx.call('/api/cdc/Invoice',{headers:readHeaders});
+  assert.equal(missing.status,404);
+  assert.equal((await missing.json()).error,'Read endpoint not available.');
+  assert.equal(readCalls(ctx).length,before);
 });

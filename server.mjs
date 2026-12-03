@@ -8,14 +8,22 @@ const AUTHORIZE='https://appcenter.intuit.com/connect/oauth2';
 const TOKEN='https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 const REVOKE='https://developer.api.intuit.com/v2/oauth2/tokens/revoke';
 const AGING_REPORTS=new Set(['AgedReceivables','AgedPayables']);
-const REPORTS=new Set(['ProfitAndLoss','BalanceSheet','CashFlow',...AGING_REPORTS]);
-const ENTITIES=new Set(['Account','Customer','Vendor','Invoice','Bill','Payment','BillPayment','Purchase','JournalEntry','SalesReceipt','CreditMemo']);
+const REPORTS=new Set(['ProfitAndLoss','BalanceSheet','CashFlow','GeneralLedger',...AGING_REPORTS]);
+const ENTITIES=new Set(['Account','Customer','Vendor','Invoice','Bill','Payment','BillPayment','Purchase','JournalEntry','SalesReceipt','CreditMemo','Deposit','VendorCredit','RefundReceipt','Transfer']);
+const GL_COLUMNS=new Set(['tx_date','txn_type','doc_num','name','memo','account_name','split_acc','subt_nat_amount','debt_amt','credit_amt','nat_open_bal','create_by','create_date','last_mod_by','last_mod_date','is_adj','txn_id']);
 const ROOT=fileURLToPath(new URL('.',import.meta.url));
 const htmlEscape=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const random=()=>randomBytes(32).toString('base64url');
 const equal=(a,b)=>timingSafeEqual(Buffer.from(hash(a)),Buffer.from(hash(b)));
 function fault(status,message){const e=new Error(message);e.status=status;return e;}
+function validDay(v){return /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v;}
+function validIsoUtc(v){
+  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(v)) return false;
+  const d=new Date(v);if(Number.isNaN(d.getTime())) return false;
+  const iso=d.toISOString();return iso===v || iso.replace('.000Z','Z')===v;
+}
+function validColumns(v){const cols=v.split(',');return cols.every(c=>GL_COLUMNS.has(c)) && new Set(cols).size===cols.length;}
 
 export function configFromEnv(e=process.env){
   const origin=new URL(e.PUBLIC_ORIGIN || 'http://127.0.0.1:3000');
@@ -140,20 +148,51 @@ export async function createConnector(config,{fetchImpl=fetch,now=Date.now}={}){
     const q=new URLSearchParams();
     if(AGING_REPORTS.has(report)){
       for(const [k,v] of url.searchParams){
-        if(k!=='report_date' || q.has(k) || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v)) || new Date(v).toISOString().slice(0,10)!==v)throw fault(400,'Aging requires one valid report_date only.');
+        if(k!=='report_date' || q.has(k) || !validDay(v))throw fault(400,'Aging requires one valid report_date only.');
         q.set(k,v);
       }
       if(!q.has('report_date'))throw fault(400,'Aging requires report_date.');
       q.set('aging_method','Report_Date');q.set('aging_period','30');q.set('num_periods','4');
       return q;
     }
+    if(report==='GeneralLedger'){
+      for(const [k,v] of url.searchParams){
+        if(q.has(k))throw fault(400,'Unsupported report parameter.');
+        if(['start_date','end_date'].includes(k) && validDay(v))q.set(k,v);
+        else if(k==='accounting_method' && ['Cash','Accrual'].includes(v))q.set(k,v);
+        else if(k==='account' && /^\d{1,15}(,\d{1,15})*$/.test(v))q.set(k,v);
+        else if(k==='columns' && validColumns(v))q.set(k,v);
+        else throw fault(400,'Unsupported report parameter.');
+      }
+      if(!q.has('start_date') || !q.has('end_date'))throw fault(400,'GeneralLedger requires start_date and end_date.');
+      if(q.get('start_date')>q.get('end_date'))throw fault(400,'Report dates are reversed.');
+      if(Date.parse(q.get('end_date'))-Date.parse(q.get('start_date'))>31*24*60*60*1000)throw fault(400,'GeneralLedger date range cannot exceed 31 days.');
+      return q;
+    }
     for(const [k,v] of url.searchParams){
-      if(['start_date','end_date'].includes(k) && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v)q.set(k,v);
+      if(['start_date','end_date'].includes(k) && validDay(v))q.set(k,v);
       else if(k==='accounting_method' && ['Cash','Accrual'].includes(v))q.set(k,v);
       else if(k==='summarize_column_by' && ['Total','Month','Quarter','Year'].includes(v))q.set(k,v);
       else throw fault(400,'Unsupported report parameter.');
     }
     if(q.has('start_date') && q.has('end_date') && q.get('start_date')>q.get('end_date'))throw fault(400,'Report dates are reversed.');
+    return q;
+  }
+  function cdcQuery(url){
+    const q=new URLSearchParams();
+    for(const [k,v] of url.searchParams){
+      if(q.has(k))throw fault(400,'Unsupported parameter.');
+      if(k==='entities'){
+        const names=v.split(',');
+        if(names.some(name=>!ENTITIES.has(name)) || new Set(names).size!==names.length)throw fault(400,'Unsupported parameter.');
+        q.set(k,v);
+      }else if(k==='changedSince' && validIsoUtc(v)){
+        const age=now()-Date.parse(v);
+        if(age<0 || age>30*24*60*60*1000)throw fault(400,'changedSince must be within the last 30 days.');
+        q.set(k,v);
+      }else throw fault(400,'Unsupported parameter.');
+    }
+    if(!q.has('entities') || !q.has('changedSince'))throw fault(400,'CDC requires entities and changedSince.');
     return q;
   }
   async function handler(req,res){
@@ -211,12 +250,19 @@ export async function createConnector(config,{fetchImpl=fetch,now=Date.now}={}){
         if(!configured())throw fault(503,'Connection configuration is incomplete.');
         let resource,params;
         if(path==='/api/company'){resource='companyinfo';params=new URLSearchParams();if(url.search)throw fault(400,'Unsupported parameter.');}
+        else if(path==='/api/cdc'){resource='cdc';params=cdcQuery(url);}
         else if(path.startsWith('/api/reports/') && REPORTS.has(path.split('/')[3]) && path.split('/').length===4){resource=`reports/${path.split('/')[3]}`;params=reportQuery(url,path.split('/')[3]);}
         else if(path.startsWith('/api/entities/') && ENTITIES.has(path.split('/')[3]) && path.split('/').length===4){
-          for(const k of url.searchParams.keys())if(!['start','limit'].includes(k))throw fault(400,'Unsupported parameter.');
+          let updatedSince='';let sawUpdated=false;
+          for(const [k,v] of url.searchParams){
+            if(k==='updated_since'){if(sawUpdated || !validIsoUtc(v))throw fault(400,'Invalid updated_since.');sawUpdated=true;updatedSince=v;}
+            else if(!['start','limit'].includes(k))throw fault(400,'Unsupported parameter.');
+          }
           const start=url.searchParams.get('start') || '1',limit=url.searchParams.get('limit') || '100';
           if(!/^\d{1,7}$/.test(start) || Number(start)<1 || !/^\d{1,4}$/.test(limit) || Number(limit)<1 || Number(limit)>1000)throw fault(400,'Invalid pagination.');
-          resource='query';params=new URLSearchParams({query:`select * from ${path.split('/')[3]} startposition ${Number(start)} maxresults ${Number(limit)}`});
+          const entity=path.split('/')[3];
+          const filter=updatedSince?` where MetaData.LastUpdatedTime >= '${updatedSince}' orderby MetaData.LastUpdatedTime`:'';
+          resource='query';params=new URLSearchParams({query:`select * from ${entity}${filter} startposition ${Number(start)} maxresults ${Number(limit)}`});
         }else throw fault(404,'Read endpoint not available.');
         const payload=await serial(async()=>{
           const t=await activeToken();const suffix=resource==='companyinfo'?`companyinfo/${t.realm}`:resource;
